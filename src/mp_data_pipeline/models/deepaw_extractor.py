@@ -216,6 +216,85 @@ class DeePAWAtomFeatureExtractor(nn.Module):
         
         return input_dict
     
+    def _prepare_atom_forward(
+        self,
+        atomic_numbers: torch.Tensor,
+        positions: torch.Tensor,
+        edge_index: torch.Tensor,
+    ):
+        """Prepare initial state and edge data for atom block message passing.
+
+        Returns:
+            x: (N, num_sphere_basis, sphere_channels) initial atom features
+            edge_embedding: (E, n_rbf) distance RBF
+            edge_distance: (E,) edge distances
+            edge_index_2d: (2, E) edge indices
+            wigner_and_M_mapping: rotation matrices
+            wigner_and_M_mapping_inv: inverse rotation matrices
+            edge_envelope: (E, 1, 1) envelope values
+            num_atoms: int
+        """
+        atomic_numbers = atomic_numbers.to(self.device)
+        positions = positions.to(self.device)
+        edge_index = edge_index.to(self.device)
+
+        atom_edges = edge_index.t()  # (E, 2)
+        atom_edges_displacement = torch.zeros(
+            atom_edges.shape[0], 3,
+            dtype=positions.dtype,
+            device=self.device,
+        )
+        cell = torch.eye(3, dtype=positions.dtype, device=self.device)
+
+        input_dict = self._convert_to_deepaw_format(
+            atomic_numbers, positions, cell,
+            atom_edges, atom_edges_displacement,
+        )
+
+        num_atoms = len(atomic_numbers)
+        x = torch.zeros(
+            num_atoms, self.num_sphere_basis, self.sphere_channels,
+            dtype=positions.dtype, device=self.device,
+        )
+        x[:, 0, :] = self.atom_embedding(atomic_numbers)
+
+        atom_edges = input_dict["atom_edges"].squeeze(0)
+        atom_edges_disp = input_dict["atom_edges_displacement"].squeeze(0)
+
+        displacement = torch.matmul(
+            atom_edges_disp.unsqueeze(1), cell
+        ).squeeze(1)
+
+        edge_vec = positions[atom_edges[:, 1]] - (positions[atom_edges[:, 0]] + displacement)
+        edge_distance = edge_vec.norm(dim=1)
+
+        edge_embedding = self.distance_expansion(edge_distance)
+        edge_envelope = self.envelope(edge_distance / self.cutoff).unsqueeze(1).unsqueeze(2)
+
+        from deepaw.models.escn.rotation import init_edge_rot_euler_angles, eulers_to_wigner
+
+        euler_angles = init_edge_rot_euler_angles(edge_vec)
+        Jd = [J.to(device=self.device, dtype=edge_vec.dtype) for J in self.model.Jd_buffers]
+        wigner = eulers_to_wigner(euler_angles, 0, self.lmax, Jd)
+        wigner_inv = wigner.transpose(1, 2).contiguous()
+
+        coeff_idx = self.mappingReduced.coefficient_idx(self.lmax, self.mmax)
+        if self.mmax != self.lmax:
+            wigner = wigner.index_select(1, coeff_idx)
+            wigner_inv = wigner_inv.index_select(2, coeff_idx)
+
+        to_m = self.mappingReduced.to_m.to(wigner.dtype)
+        wigner_and_M_mapping = torch.einsum("mk,nkj->nmj", to_m, wigner)
+        wigner_and_M_mapping_inv = torch.einsum("njk,mk->njm", wigner_inv, to_m)
+
+        edge_index_2d = torch.stack([atom_edges[:, 0], atom_edges[:, 1]], dim=0)
+
+        return (
+            x, edge_embedding, edge_distance, edge_index_2d,
+            wigner_and_M_mapping, wigner_and_M_mapping_inv,
+            edge_envelope, num_atoms,
+        )
+
     @torch.no_grad()
     def extract_atom_features(
         self,
@@ -233,110 +312,56 @@ class DeePAWAtomFeatureExtractor(nn.Module):
         Returns:
             (N, 3200) atom features (flattened spherical harmonics representation)
         """
-        # Ensure correct device
-        atomic_numbers = atomic_numbers.to(self.device)
-        positions = positions.to(self.device)
-        edge_index = edge_index.to(self.device)
-
-        # Use pre-built graph structure (no need to rebuild with cell)
-        # Convert edge_index format: (2, E) -> (E, 2) for DeePAW
-        atom_edges = edge_index.t()  # (E, 2)
-
-        # No displacement needed since we're not using PBC
-        atom_edges_displacement = torch.zeros(
-            atom_edges.shape[0], 3,
-            dtype=positions.dtype,
-            device=self.device
+        (x, edge_embedding, edge_distance, edge_index_2d,
+         wigner_and_M_mapping, wigner_and_M_mapping_inv,
+         edge_envelope, num_atoms) = self._prepare_atom_forward(
+            atomic_numbers, positions, edge_index
         )
 
-        # Dummy cell (not used in computation)
-        cell = torch.eye(3, dtype=positions.dtype, device=self.device)
-
-        # Convert to DeePAW format
-        input_dict = self._convert_to_deepaw_format(
-            atomic_numbers,
-            positions,
-            cell,
-            atom_edges,
-            atom_edges_displacement,
-        )
-        
-        # Extract atom features (following F_nonlocal_escn forward logic)
-        num_atoms = len(atomic_numbers)
-        
-        # 1. Atom embedding
-        x = torch.zeros(
-            num_atoms, self.num_sphere_basis, self.sphere_channels,
-            dtype=positions.dtype, device=self.device,
-        )
-        x[:, 0, :] = self.atom_embedding(atomic_numbers)  # Place at L=0
-        
-        # 2. Compute edge data
-        atom_edges = input_dict["atom_edges"].squeeze(0)  # (E, 2)
-        atom_edges_disp = input_dict["atom_edges_displacement"].squeeze(0)  # (E, 3)
-        
-        # Compute edge vectors
-        unitcell = cell
-        displacement = torch.matmul(
-            atom_edges_disp.unsqueeze(1), unitcell
-        ).squeeze(1)  # (E, 3)
-        
-        neigh_pos = positions[atom_edges[:, 0]]
-        neigh_abs_pos = neigh_pos + displacement
-        this_pos = positions[atom_edges[:, 1]]
-        edge_vec = this_pos - neigh_abs_pos  # (E, 3)
-        
-        edge_distance = edge_vec.norm(dim=1)
-        
-        # Distance embedding
-        edge_embedding = self.distance_expansion(edge_distance)
-        
-        # Envelope
-        edge_envelope = self.envelope(edge_distance / self.cutoff)
-        edge_envelope = edge_envelope.unsqueeze(1).unsqueeze(2)  # (E, 1, 1)
-        
-        # Euler angles and Wigner-D matrices
-        from deepaw.models.escn.rotation import init_edge_rot_euler_angles, eulers_to_wigner
-        
-        euler_angles = init_edge_rot_euler_angles(edge_vec)
-        
-        # Load Jd buffers
-        Jd = [J.to(device=self.device, dtype=edge_vec.dtype) for J in self.model.Jd_buffers]
-        
-        wigner = eulers_to_wigner(euler_angles, 0, self.lmax, Jd)
-        wigner_inv = wigner.transpose(1, 2).contiguous()
-        
-        # Select subset for mmax
-        coeff_idx = self.mappingReduced.coefficient_idx(self.lmax, self.mmax)
-        if self.mmax != self.lmax:
-            wigner = wigner.index_select(1, coeff_idx)
-            wigner_inv = wigner_inv.index_select(2, coeff_idx)
-        
-        # Combine with coefficient mapping
-        to_m = self.mappingReduced.to_m.to(wigner.dtype)
-        wigner_and_M_mapping = torch.einsum("mk,nkj->nmj", to_m, wigner)
-        wigner_and_M_mapping_inv = torch.einsum("njk,mk->njm", wigner_inv, to_m)
-        
-        # Edge index
-        edge_index = torch.stack([atom_edges[:, 0], atom_edges[:, 1]], dim=0)
-        
-        # 3. Message passing through atom_blocks
         for block in self.atom_blocks:
             x = block(
-                x,
-                edge_embedding,
-                edge_distance,
-                edge_index,
-                wigner_and_M_mapping,
-                wigner_and_M_mapping_inv,
-                edge_envelope,
+                x, edge_embedding, edge_distance, edge_index_2d,
+                wigner_and_M_mapping, wigner_and_M_mapping_inv, edge_envelope,
             )
-        
-        # 4. Flatten spherical harmonics representation
-        # x: (N, 25, 128) → (N, 3200)
-        atom_features = x.reshape(num_atoms, -1)
-        
-        return atom_features
+
+        return x.reshape(num_atoms, -1)
+
+    @torch.no_grad()
+    def extract_all_layer_features(
+        self,
+        atomic_numbers: torch.Tensor,
+        positions: torch.Tensor,
+        edge_index: torch.Tensor,
+    ) -> list:
+        """Extract per-layer atom features from all atom_blocks.
+
+        Returns the intermediate output after each atom_block layer,
+        needed by the GAT formation energy head (Eq. 10 in design doc).
+
+        Args:
+            atomic_numbers: (N,) atomic numbers (int64)
+            positions: (N, 3) atomic positions
+            edge_index: (2, E) edge indices
+
+        Returns:
+            List of length N_L, each element (N, 3200) flattened features
+            [h^(1), h^(2), ..., h^(N_L)]
+        """
+        (x, edge_embedding, edge_distance, edge_index_2d,
+         wigner_and_M_mapping, wigner_and_M_mapping_inv,
+         edge_envelope, num_atoms) = self._prepare_atom_forward(
+            atomic_numbers, positions, edge_index
+        )
+
+        layer_features = []
+        for block in self.atom_blocks:
+            x = block(
+                x, edge_embedding, edge_distance, edge_index_2d,
+                wigner_and_M_mapping, wigner_and_M_mapping_inv, edge_envelope,
+            )
+            layer_features.append(x.reshape(num_atoms, -1))
+
+        return layer_features
     
     def forward(self, batch_dict: dict) -> torch.Tensor:
         """Forward pass for batch processing.
